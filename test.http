@@ -1,0 +1,8 @@
+### 3. Создание заказа (финальный тест)
+POST http://localhost:5000/api/orders
+Content-Type: application/json
+Authorization: Bearer 00628b2c9ed50e97e3085bb5d69b69776ee045ff1c5888bf3c72e8ff79669db8
+
+{
+  "amount": 1000
+}

@@ -1,0 +1,19 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "rootDir": "./src",
+    "outDir": "./dist",
+
+    /* Дополнительные настройки для совместимости */
+    "esModuleInterop": true,
+    "forceConsistentCasingInFileNames": true,
+
+    /* Строгие проверки (для диплома по ИБ — самое то!) */
+    "strict": true,
+    "skipLibCheck": true,
+    "noUncheckedIndexedAccess": true
+  },
+  "include": ["src/**/*"]
+}

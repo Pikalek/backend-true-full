@@ -1,0 +1,62 @@
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+enum UserRole {
+  client
+  provider
+}
+
+enum OrderStatus {
+  pending
+  active
+  completed
+  cancelled
+}
+
+model User {
+  id             String    @id @default(uuid())
+  phone          String    @unique
+  passwordHash   String
+  fullName       String
+  role           UserRole
+  createdAt      DateTime  @default(now())
+  sessions       Session[]
+  clientOrders   Order[]   @relation("ClientOrders")
+  providerOrders Order[]   @relation("ProviderOrders")
+}
+
+model Session {
+  id         String   @id @default(uuid())
+  userId     String
+  token      String   @unique
+  location   String?
+  deviceName String
+  createdAt  DateTime @default(now())
+  expiresAt  DateTime
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+model Order {
+  id          String      @id @default(uuid())
+  clientId    String
+  providerId  String?
+  client      User        @relation("ClientOrders", fields: [clientId], references: [id], onDelete: Cascade)
+  provider    User?       @relation("ProviderOrders", fields: [providerId], references: [id], onDelete: SetNull)
+  status      OrderStatus @default(pending)
+  amount      Decimal     @db.Decimal(10, 2)
+  createdAt   DateTime    @default(now())
+  updatedAt   DateTime    @updatedAt
+
+  @@index([clientId])
+  @@index([providerId])
+  @@index([status])
+}

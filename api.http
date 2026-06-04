@@ -1,0 +1,21 @@
+# Регистрация
+POST http://localhost:5000/api/auth/register
+Content-Type: application/json
+
+{
+  "phone": "87071234567",
+  "password": "password123",
+  "fullName": "Иван Иванов",
+  "role": "client"
+}
+
+###
+
+# Логин
+POST http://localhost:5000/api/auth/login
+Content-Type: application/json
+
+{
+  "phone": "87071234567",
+  "password": "password123"
+}
