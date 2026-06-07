@@ -20,16 +20,24 @@ enum OrderStatus {
 }
 
 model User {
-  id             String    @id @default(uuid())
-  phone          String    @unique
-  email          String?   @unique // Добавили поле email (опциональное, но уникальное)
-  passwordHash   String
-  fullName       String
-  role           UserRole
-  createdAt      DateTime  @default(now())
-  sessions       Session[]
-  clientOrders   Order[]   @relation("ClientOrders")
-  providerOrders Order[]   @relation("ProviderOrders")
+  id                String    @id @default(uuid())
+  phone             String    @unique
+  email             String?   @unique
+  passwordHash      String
+  fullName          String
+  role              UserRole
+  createdAt         DateTime  @default(now())
+
+  // Поля 2FA — только один раз:
+  twoFactorEnabled    Boolean   @default(false)
+  twoFactorCode       String?
+  twoFactorExpiresAt  DateTime?
+  twoFactorMethod     String?
+
+  // Отношения:
+  sessions          Session[]
+  clientOrders      Order[]   @relation("ClientOrders")
+  providerOrders    Order[]   @relation("ProviderOrders")
 }
 
 model Session {
