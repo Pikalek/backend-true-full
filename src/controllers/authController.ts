@@ -1,8 +1,15 @@
 import { Request, Response } from 'express';
 import bcrypt from 'bcrypt';
-import crypto from 'crypto';
+import nodeCrypto from 'crypto';
 import prisma from '../db.js';
+import { generateSecret } from '@otplib/core';
+import { verify } from '@otplib/totp';
+import { generateTOTP } from '@otplib/uri';
+import { base32 } from '@otplib/plugin-base32-scure';
+import { crypto } from '@otplib/plugin-crypto-noble';
+import qrcode from 'qrcode';
 import { UserRole } from '@prisma/client';
+import { decrypt, encrypt } from '../utils/crypto.js';
 
 const normalizePhone = (p: string): string | null => {
   if (!p) return null;
@@ -14,15 +21,133 @@ const normalizePhone = (p: string): string | null => {
   return normalized.length >= 10 && normalized.length <= 15 ? normalized : null;
 };
 
-const TWO_FACTOR_METHODS = ['sms', 'app', 'backup'] as const;
+type UserWithEncryptedSensitiveData = {
+  innEncrypted?: string | null;
+  passportDataEncrypted?: string | null;
+  [key: string]: unknown;
+};
+
+class IdentityValidationError extends Error {}
+
+const normalizeInnForEncryption = (value: unknown): string => {
+  if (typeof value !== 'string') {
+    throw new IdentityValidationError('inn must be a string');
+  }
+
+  const inn = value.replace(/\D/g, '');
+  if (inn.length !== 12) {
+    throw new IdentityValidationError('inn must contain exactly 12 digits');
+  }
+
+  return inn;
+};
+
+const normalizePassportDataForEncryption = (value: unknown): string => {
+  if (typeof value !== 'string' || value.trim().length === 0) {
+    throw new IdentityValidationError('passportData must be a non-empty string');
+  }
+
+  const passportData = value.trim();
+  const dataUrlMatch = passportData.match(/^data:([^;,]+);base64,(.+)$/s);
+
+  if (!dataUrlMatch) {
+    return passportData;
+  }
+
+  const base64Payload = dataUrlMatch[2];
+  if (!base64Payload) {
+    throw new IdentityValidationError('passportData base64 payload is empty');
+  }
+
+  const decoded = Buffer.from(base64Payload, 'base64');
+  if (decoded.length === 0) {
+    throw new IdentityValidationError('passportData base64 payload is invalid');
+  }
+
+  return passportData;
+};
+
+const encryptSensitiveProfileData = (
+  payload: Record<string, unknown>,
+): Record<string, string | null> => {
+  const data: Record<string, string | null> = {};
+
+  if (Object.prototype.hasOwnProperty.call(payload, 'inn')) {
+    data.innEncrypted = encrypt(normalizeInnForEncryption(payload.inn));
+  }
+
+  if (Object.prototype.hasOwnProperty.call(payload, 'passportData')) {
+    data.passportDataEncrypted = encrypt(
+      normalizePassportDataForEncryption(payload.passportData),
+    );
+  }
+
+  return data;
+};
+
+const decryptSensitiveProfileData = <T extends UserWithEncryptedSensitiveData>(
+  user: T,
+) => {
+  const { innEncrypted, passportDataEncrypted, ...publicUser } = user;
+
+  return {
+    ...publicUser,
+    inn: decrypt(innEncrypted),
+    passportData: decrypt(passportDataEncrypted),
+  };
+};
+
+const TWO_FACTOR_METHODS = ['sms', 'totp', 'backup'] as const;
 type TwoFactorMethod = (typeof TWO_FACTOR_METHODS)[number];
 
+type MaybeTwoFactorMethod = string | undefined | null;
+
+const normalizeMfaMethod = (method: any): TwoFactorMethod | null => {
+  if (typeof method !== 'string') return null;
+  const normalized = method === 'app' ? 'totp' : method;
+  return TWO_FACTOR_METHODS.includes(normalized as TwoFactorMethod)
+    ? (normalized as TwoFactorMethod)
+    : null;
+};
+
 const isValidTwoFactorMethod = (method: any): method is TwoFactorMethod =>
-  TWO_FACTOR_METHODS.includes(method);
+  normalizeMfaMethod(method) !== null;
+
+const mergeMfaMethods = (
+  existing: string[] = [],
+  method: TwoFactorMethod,
+): string[] => {
+  return Array.from(new Set([...existing, method]));
+};
+
+const removeMfaMethod = (
+  existing: string[] = [],
+  method: TwoFactorMethod,
+): string[] => {
+  return existing.filter((item) => item !== method);
+};
+
+const resolveEnabledMethods = (user: any): string[] => {
+  const methods = Array.isArray(user?.enabledMfaMethods)
+    ? user.enabledMfaMethods
+    : [];
+  const fallbackMethods = [] as string[];
+
+  if (methods.length === 0) {
+    if (user?.isSmsEnabled) fallbackMethods.push('sms');
+    if (user?.isOtpEnabled) fallbackMethods.push('totp');
+    if (user?.twoFactorMethod === 'backup') fallbackMethods.push('backup');
+  }
+
+  return Array.from(new Set([...methods, ...fallbackMethods]));
+};
 
 const createSession = async (userId: string, deviceName: string) => {
-  const rawToken = crypto.randomBytes(32).toString('hex');
-  const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+  const rawToken = nodeCrypto.randomBytes(32).toString('hex');
+  const tokenHash = nodeCrypto
+    .createHash('sha256')
+    .update(rawToken)
+    .digest('hex');
   await prisma.session.create({
     data: {
       userId,
@@ -65,6 +190,7 @@ export const register = async (req: Request, res: Response): Promise<void> => {
         passwordHash,
         fullName,
         role: role || UserRole.client,
+        ...encryptSensitiveProfileData(req.body),
       },
     });
 
@@ -74,7 +200,7 @@ export const register = async (req: Request, res: Response): Promise<void> => {
       (req.headers['user-agent'] as string) ||
       'Неизвестное устройство';
     const token = await createSession(user.id, ua);
-    res.status(201).json({ token, user });
+    res.status(201).json({ token, user: decryptSensitiveProfileData(user) });
   } catch (error) {
     res.status(500).json({ error: 'Ошибка сервера' });
   }
@@ -98,7 +224,19 @@ export const login = async (req: Request, res: Response): Promise<void> => {
       (req.headers['user-agent'] as string) ||
       'Неизвестное устройство';
     const token = await createSession(user.id, ua);
-    res.status(200).json({ token, user });
+    const availableMethods = resolveEnabledMethods(user);
+    const preferredMethod = availableMethods.includes(
+      user.twoFactorMethod || '',
+    )
+      ? user.twoFactorMethod
+      : availableMethods[0] || null;
+
+    res.status(200).json({
+      token,
+      user: decryptSensitiveProfileData(user),
+      availableMethods,
+      preferredMethod,
+    });
   } catch (error) {
     res.status(500).json({ error: 'Ошибка сервера' });
   }
@@ -112,7 +250,10 @@ export const getMe = async (req: Request, res: Response): Promise<void> => {
       res.status(401).json({ error: 'Нет доступа' });
       return;
     }
-    const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+    const tokenHash = nodeCrypto
+      .createHash('sha256')
+      .update(token)
+      .digest('hex');
     const session = await prisma.session.findFirst({
       where: { token: tokenHash },
       include: { user: true },
@@ -121,7 +262,7 @@ export const getMe = async (req: Request, res: Response): Promise<void> => {
       res.status(401).json({ error: 'Сессия не найдена' });
       return;
     }
-    res.status(200).json(session.user);
+    res.status(200).json(decryptSensitiveProfileData(session.user));
   } catch (error) {
     res.status(500).json({ error: 'Ошибка сервера' });
   }
@@ -130,7 +271,7 @@ export const getMe = async (req: Request, res: Response): Promise<void> => {
 const getSession = async (req: Request) => {
   const token = extractToken(req);
   if (!token) return null;
-  const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+  const tokenHash = nodeCrypto.createHash('sha256').update(token).digest('hex');
   return prisma.session.findFirst({ where: { token: tokenHash } });
 };
 
@@ -138,6 +279,234 @@ const getSessionUser = async (req: Request) => {
   const session = await getSession(req);
   if (!session) return null;
   return prisma.user.findUnique({ where: { id: session.userId } });
+};
+
+const formatBackupCode = (): string => {
+  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
+  let code = '';
+  for (let i = 0; i < 8; i += 1) {
+    code += chars[Math.floor(Math.random() * chars.length)];
+  }
+  return `${code.slice(0, 4)}-${code.slice(4)}`;
+};
+
+const generateBackupCodes = async (userId: string): Promise<string[]> => {
+  const codes = Array.from({ length: 8 }, () => formatBackupCode());
+
+  await prisma.backupCode.deleteMany({ where: { userId } });
+
+  const hashedCodes = await Promise.all(
+    codes.map(async (code) => ({
+      codeHash: await bcrypt.hash(code, 10),
+      userId,
+    })),
+  );
+
+  await prisma.backupCode.createMany({ data: hashedCodes });
+  return codes;
+};
+
+const hasUnusedBackupCodes = async (userId: string): Promise<boolean> => {
+  const count = await prisma.backupCode.count({
+    where: { userId, isUsed: false },
+  });
+  return count > 0;
+};
+
+export const generateBackupCodesRoute = async (
+  req: Request,
+  res: Response,
+): Promise<Response> => {
+  try {
+    const user = await getSessionUser(req);
+    if (!user) {
+      return res.status(401).json({ error: 'Сессия не найдена' });
+    }
+
+    const codes = await generateBackupCodes(user.id);
+    const currentMethods = user.enabledMfaMethods ?? [];
+    const enabledMethods = mergeMfaMethods(currentMethods, 'backup');
+    await prisma.user.update({
+      where: { id: user.id },
+      data: {
+        enabledMfaMethods: enabledMethods,
+        twoFactorEnabled: true,
+        twoFactorMethod: 'backup',
+        twoFactorCode: null,
+        twoFactorExpiresAt: null,
+      },
+    });
+
+    return res.status(200).json({ codes });
+  } catch (error) {
+    console.error('Ошибка generateBackupCodesRoute:', error);
+    return res.status(500).json({ error: 'Ошибка генерации резервных кодов' });
+  }
+};
+
+export const backupCodesStatus = async (
+  req: Request,
+  res: Response,
+): Promise<Response> => {
+  try {
+    const user = await getSessionUser(req);
+    if (!user) {
+      return res.status(401).json({ error: 'Сессия не найдена' });
+    }
+
+    const count = await prisma.backupCode.count({
+      where: { userId: user.id, isUsed: false },
+    });
+
+    return res.status(200).json({ hasExistingCodes: count > 0 });
+  } catch (error) {
+    console.error('Ошибка backupCodesStatus:', error);
+    return res.status(500).json({ error: 'Ошибка проверки резервных кодов' });
+  }
+};
+export const updateProfile = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const { avatarUrl } = req.body;
+    const hasInn = typeof req.body.inn === 'string' && req.body.inn.trim().length > 0;
+    const hasPassportData =
+      typeof req.body.passportData === 'string' &&
+      req.body.passportData.trim().length > 0;
+    const session = await getSession(req);
+    
+    if (!session) {
+      res.status(401).json({ error: 'Сессия не найдена' });
+      return;
+    }
+
+    let encryptedSensitiveData: Record<string, string | null>;
+    try {
+      encryptedSensitiveData = encryptSensitiveProfileData(req.body);
+    } catch (error) {
+      console.error('Identity encryption failed:', {
+        innType: typeof req.body.inn,
+        passportDataType: typeof req.body.passportData,
+        passportDataLength:
+          typeof req.body.passportData === 'string'
+            ? req.body.passportData.length
+            : null,
+      });
+      console.error(error);
+
+      if (error instanceof IdentityValidationError) {
+        res.status(400).json({ error: error.message });
+        return;
+      }
+
+      res.status(500).json({ error: 'Ошибка шифрования документов' });
+      return;
+    }
+
+    const updateData = {
+      avatarUrl,
+      ...encryptedSensitiveData,
+      ...(hasInn && hasPassportData ? { isDocumentsVerified: true } : {}),
+    };
+
+    const updatedUser = await prisma.user.update({
+      where: { id: session.userId },
+      data: updateData,
+    });
+
+    res.status(200).json(decryptSensitiveProfileData(updatedUser));
+  } catch (error) {
+    console.error('Ошибка обновления профиля:', error);
+    res.status(500).json({ error: 'Ошибка сервера' });
+  }
+};
+export const getAvailableMfaMethods = async (
+  req: Request,
+  res: Response,
+): Promise<Response> => {
+  try {
+    const user = await getSessionUser(req);
+    if (!user) {
+      return res.status(401).json({ error: 'Сессия не найдена' });
+    }
+
+    const availableMethods = resolveEnabledMethods(user);
+    const preferredMethod = availableMethods.includes(
+      user.twoFactorMethod || '',
+    )
+      ? user.twoFactorMethod
+      : availableMethods[0] || null;
+
+    return res.status(200).json({ availableMethods, preferredMethod });
+  } catch (error) {
+    console.error('Ошибка getAvailableMfaMethods:', error);
+    return res.status(500).json({ error: 'Ошибка получения методов 2FA' });
+  }
+};
+
+export const resetBackupCodes = async (
+  req: Request,
+  res: Response,
+): Promise<Response> => {
+  try {
+    const { password } = req.body;
+    if (!password || typeof password !== 'string') {
+      return res.status(400).json({ error: 'Требуется пароль' });
+    }
+
+    const user = await getSessionUser(req);
+    if (!user) {
+      return res.status(401).json({ error: 'Сессия не найдена' });
+    }
+
+    const isMatch = await bcrypt.compare(password, user.passwordHash);
+    if (!isMatch) {
+      return res.status(403).json({ error: 'Неверный пароль' });
+    }
+
+    await prisma.backupCode.deleteMany({ where: { userId: user.id } });
+    return res.status(200).json({ message: 'Резервные коды сброшены' });
+  } catch (error) {
+    console.error('Ошибка resetBackupCodes:', error);
+    return res.status(500).json({ error: 'Ошибка сброса резервных кодов' });
+  }
+};
+
+export const verifyBackupCode = async (
+  req: Request,
+  res: Response,
+): Promise<Response> => {
+  try {
+    const { code } = req.body;
+    if (!code || typeof code !== 'string') {
+      return res.status(400).json({ error: 'Введите резервный код' });
+    }
+
+    const user = await getSessionUser(req);
+    if (!user) {
+      return res.status(401).json({ error: 'Сессия не найдена' });
+    }
+
+    const backupCodes = await prisma.backupCode.findMany({
+      where: { userId: user.id, isUsed: false },
+    });
+
+    for (const backupCode of backupCodes) {
+      if (await bcrypt.compare(code, backupCode.codeHash)) {
+        await prisma.backupCode.update({
+          where: { id: backupCode.id },
+          data: { isUsed: true },
+        });
+
+        return res.status(200).json({ message: 'Резервный код принят' });
+      }
+    }
+
+    return res
+      .status(400)
+      .json({ error: 'Неверный или уже использованный резервный код' });
+  } catch (error) {
+    console.error('Ошибка verifyBackupCode:', error);
+    return res.status(500).json({ error: 'Ошибка проверки резервного кода' });
+  }
 };
 
 export const toggle2FA = async (
@@ -151,32 +520,47 @@ export const toggle2FA = async (
     }
 
     const { enabled, method, confirmed, code } = req.body;
-    console.log('Получен запрос toggle2FA. Статус confirmed:', confirmed);
+    const normalizedMethod = normalizeMfaMethod(method);
+    if (!normalizedMethod) {
+      return res.status(400).json({ error: 'Неверный метод 2FA' });
+    }
+
+    const user = await prisma.user.findUnique({
+      where: { id: session.userId },
+    });
+
+    if (!user) {
+      return res.status(401).json({ error: 'Пользователь не найден' });
+    }
 
     if (enabled) {
-      if (!isValidTwoFactorMethod(method)) {
-        return res.status(400).json({ error: 'Неверный метод 2FA' });
-      }
-
       if (!confirmed) {
-        const generatedCode = Math.floor(100000 + Math.random() * 900000).toString();
+        const generatedCode = Math.floor(
+          100000 + Math.random() * 900000,
+        ).toString();
         const expiresAt = new Date(Date.now() + 5 * 60 * 1000);
 
         await prisma.user.update({
           where: { id: session.userId },
           data: {
-            twoFactorMethod: method,
+            twoFactorMethod: normalizedMethod,
             twoFactorCode: generatedCode,
             twoFactorExpiresAt: expiresAt,
           },
         });
 
-        if (method === 'sms') {
-          console.log(`[SMS-MOCK] Код для 2FA (${method}): ${generatedCode}`);
-        } else if (method === 'app') {
-          console.log(`[APP-MOCK] Код для 2FA (${method}): ${generatedCode}`);
+        if (normalizedMethod === 'sms') {
+          console.log(
+            `[SMS-MOCK] Код для 2FA (${normalizedMethod}): ${generatedCode}`,
+          );
+        } else if (normalizedMethod === 'totp') {
+          console.log(
+            `[TOTP-MOCK] Код для 2FA (${normalizedMethod}): ${generatedCode}`,
+          );
         } else {
-          console.log(`[BACKUP-MOCK] Код для 2FA (${method}): ${generatedCode}`);
+          console.log(
+            `[BACKUP-MOCK] Код для 2FA (${normalizedMethod}): ${generatedCode}`,
+          );
         }
 
         return res.status(400).json({ error: 'Подтвердите включение 2FA' });
@@ -186,13 +570,9 @@ export const toggle2FA = async (
         return res.status(400).json({ error: 'Введите код подтверждения 2FA' });
       }
 
-      const user = await prisma.user.findUnique({
-        where: { id: session.userId },
-      });
-
       if (
         !user ||
-        user.twoFactorMethod !== method ||
+        user.twoFactorMethod !== normalizedMethod ||
         user.twoFactorCode !== code ||
         !user.twoFactorExpiresAt ||
         new Date() > user.twoFactorExpiresAt
@@ -200,30 +580,61 @@ export const toggle2FA = async (
         return res.status(400).json({ error: 'Неверный или просроченный код' });
       }
 
+      const enabledMethods = mergeMfaMethods(
+        user.enabledMfaMethods ?? [],
+        normalizedMethod,
+      );
+      const updateData: any = {
+        twoFactorEnabled: enabledMethods.length > 0,
+        enabledMfaMethods: enabledMethods,
+        twoFactorMethod: normalizedMethod,
+        twoFactorCode: null,
+        twoFactorExpiresAt: null,
+      };
+
+      if (normalizedMethod === 'sms') updateData.isSmsEnabled = true;
+      if (normalizedMethod === 'totp') updateData.isOtpEnabled = true;
+
       const updatedUser = await prisma.user.update({
         where: { id: user.id },
-        data: {
-          twoFactorEnabled: true,
-          twoFactorMethod: method,
-          twoFactorCode: null,
-          twoFactorExpiresAt: null,
-        },
+        data: updateData,
       });
 
-      return res.status(200).json({ message: '2FA успешно активирована', user: updatedUser });
+      return res
+        .status(200)
+        .json({ message: '2FA успешно активирована', user: updatedUser });
+    }
+
+    const enabledMethods = removeMfaMethod(
+      user.enabledMfaMethods ?? [],
+      normalizedMethod,
+    );
+    const updateData: any = {
+      enabledMfaMethods: enabledMethods,
+      isSmsEnabled: normalizedMethod === 'sms' ? false : user.isSmsEnabled,
+      isOtpEnabled: normalizedMethod === 'totp' ? false : user.isOtpEnabled,
+    };
+
+    if (enabledMethods.length === 0) {
+      updateData.twoFactorEnabled = false;
+      updateData.twoFactorMethod = null;
+      updateData.twoFactorCode = null;
+      updateData.twoFactorExpiresAt = null;
+      if (normalizedMethod === 'backup') {
+        await prisma.backupCode.deleteMany({ where: { userId: user.id } });
+      }
+    } else if (user.twoFactorMethod === normalizedMethod) {
+      updateData.twoFactorMethod = enabledMethods[0];
     }
 
     const updatedUser = await prisma.user.update({
-      where: { id: session.userId },
-      data: {
-        twoFactorEnabled: false,
-        twoFactorMethod: null,
-        twoFactorCode: null,
-        twoFactorExpiresAt: null,
-      },
+      where: { id: user.id },
+      data: updateData,
     });
 
-    return res.status(200).json({ message: '2FA отключено', user: updatedUser });
+    return res
+      .status(200)
+      .json({ message: '2FA метод отключен', user: updatedUser });
   } catch (error) {
     console.error('Ошибка toggle2FA:', error);
     return res.status(500).json({ error: 'Ошибка 2FA' });
@@ -240,12 +651,103 @@ export const get2FAStatus = async (
       res.status(401).json({ error: 'Нет доступа' });
       return;
     }
+    const enabledMethods = resolveEnabledMethods(user);
     res.json({
-      twoFactorEnabled: user.twoFactorEnabled,
+      twoFactorEnabled: enabledMethods.length > 0,
       twoFactorMethod: user.twoFactorMethod,
+      availableMethods: enabledMethods,
+      preferredMethod: enabledMethods.includes(user.twoFactorMethod ?? '')
+        ? user.twoFactorMethod
+        : enabledMethods[0] || null,
+      isSmsEnabled: user.isSmsEnabled,
+      isOtpEnabled: user.isOtpEnabled,
+      enabledMfaMethods: enabledMethods,
     });
   } catch (error) {
     res.status(500).json({ error: 'Ошибка статуса 2FA' });
+  }
+};
+
+export const generateOtpSetup = async (
+  req: Request,
+  res: Response,
+): Promise<Response> => {
+  try {
+    const user = await getSessionUser(req);
+    if (!user) {
+      return res.status(401).json({ error: 'Сессия не найдена' });
+    }
+
+    const secret = generateSecret({ crypto, base32 });
+    const label = user.email || user.phone || user.id;
+    const otpAuthUrl = generateTOTP({ issuer: 'SafeService', label, secret });
+    const qrCodeUrl = await qrcode.toDataURL(otpAuthUrl);
+
+    await prisma.user.update({
+      where: { id: user.id },
+      data: {
+        otpSecret: secret,
+        isOtpEnabled: false,
+      },
+    });
+
+    return res.status(200).json({ qrCodeUrl });
+  } catch (error) {
+    console.error('Ошибка generateOtpSetup:', error);
+    return res.status(500).json({ error: 'Ошибка создания QR-кода для 2FA' });
+  }
+};
+
+export const verifyOtpToken = async (
+  req: Request,
+  res: Response,
+): Promise<Response> => {
+  try {
+    const { token } = req.body;
+    if (!token || typeof token !== 'string') {
+      return res.status(400).json({ error: 'Введите 6-значный код' });
+    }
+
+    const user = await getSessionUser(req);
+    if (!user) {
+      return res.status(401).json({ error: 'Сессия не найдена' });
+    }
+    if (!user.otpSecret) {
+      return res
+        .status(400)
+        .json({ error: 'Секрет 2FA не найден. Сначала создайте QR-код.' });
+    }
+
+    const verification = await verify({
+      token,
+      secret: user.otpSecret,
+      crypto,
+      base32,
+    });
+    if (!verification.valid) {
+      return res.status(400).json({ error: 'Неверный код 2FA' });
+    }
+
+    const enabledMethods = mergeMfaMethods(
+      user.enabledMfaMethods ?? [],
+      'totp',
+    );
+    const updatedUser = await prisma.user.update({
+      where: { id: user.id },
+      data: {
+        isOtpEnabled: true,
+        enabledMfaMethods: enabledMethods,
+        twoFactorEnabled: true,
+        twoFactorMethod: 'totp',
+      },
+    });
+
+    return res
+      .status(200)
+      .json({ message: 'TOTP успешно активирован', user: updatedUser });
+  } catch (error) {
+    console.error('Ошибка verifyOtpToken:', error);
+    return res.status(500).json({ error: 'Ошибка верификации 2FA' });
   }
 };
 
@@ -255,7 +757,8 @@ export const requestTwoFactor = async (
 ): Promise<void> => {
   try {
     const { method } = req.body;
-    if (!isValidTwoFactorMethod(method)) {
+    const normalizedMethod = normalizeMfaMethod(method);
+    if (!normalizedMethod) {
       res.status(400).json({ error: 'Неверный метод 2FA' });
       return;
     }
@@ -272,7 +775,7 @@ export const requestTwoFactor = async (
     await prisma.user.update({
       where: { id: session.userId },
       data: {
-        twoFactorMethod: method,
+        twoFactorMethod: normalizedMethod,
         twoFactorCode: code,
         twoFactorExpiresAt: expiresAt,
       },
@@ -302,11 +805,12 @@ export const verifyTwoFactorCode = async (
   try {
     console.log('Получено на сервере:', req.body);
     const { code, method } = req.body;
+    const normalizedMethod = normalizeMfaMethod(method);
 
-    if (!code || !method) {
+    if (!code || !normalizedMethod) {
       return res.status(400).json({ error: 'Недостаточно данных' });
     }
-    if (typeof code !== 'string' || typeof method !== 'string') {
+    if (typeof code !== 'string') {
       return res.status(400).json({ error: 'Неверные данные для верификации' });
     }
 
@@ -321,7 +825,7 @@ export const verifyTwoFactorCode = async (
 
     if (
       !user ||
-      user.twoFactorMethod !== method ||
+      user.twoFactorMethod !== normalizedMethod ||
       user.twoFactorCode !== code ||
       !user.twoFactorExpiresAt ||
       new Date() > user.twoFactorExpiresAt
@@ -329,12 +833,19 @@ export const verifyTwoFactorCode = async (
       return res.status(400).json({ error: 'Неверный или просроченный код' });
     }
 
+    const enabledMethods = mergeMfaMethods(
+      user.enabledMfaMethods ?? [],
+      normalizedMethod,
+    );
     await prisma.user.update({
       where: { id: user.id },
       data: {
         twoFactorEnabled: true,
+        enabledMfaMethods: enabledMethods,
         twoFactorCode: null,
         twoFactorExpiresAt: null,
+        isSmsEnabled: normalizedMethod === 'sms' ? true : user.isSmsEnabled,
+        isOtpEnabled: normalizedMethod === 'totp' ? true : user.isOtpEnabled,
       },
     });
 
@@ -372,7 +883,10 @@ export const deleteOtherSessions = async (
       return;
     }
 
-    const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+    const tokenHash = nodeCrypto
+      .createHash('sha256')
+      .update(token)
+      .digest('hex');
     const currentSession = await prisma.session.findFirst({
       where: { token: tokenHash },
     });
@@ -408,7 +922,10 @@ export const getSessions = async (
       return;
     }
 
-    const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+    const tokenHash = nodeCrypto
+      .createHash('sha256')
+      .update(token)
+      .digest('hex');
     const currentSession = await prisma.session.findFirst({
       where: { token: tokenHash },
     });
@@ -442,7 +959,10 @@ export const deleteSession = async (
   try {
     const sessionId = String(req.params.sessionId);
     const token = extractToken(req);
-    const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+    const tokenHash = nodeCrypto
+      .createHash('sha256')
+      .update(token)
+      .digest('hex');
 
     // Проверяем текущую сессию
     const currentSession = await prisma.session.findFirst({

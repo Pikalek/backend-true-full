@@ -19,6 +19,11 @@ enum OrderStatus {
   cancelled
 }
 
+enum PaymentMethod {
+  CASH
+  CARD
+}
+
 model User {
   id                String    @id @default(uuid())
   phone             String    @unique
@@ -27,17 +32,35 @@ model User {
   fullName          String
   role              UserRole
   createdAt         DateTime  @default(now())
-
-  // Поля 2FA — только один раз:
+  avatarUrl             String?
+  innEncrypted          String?
+  passportDataEncrypted String?
+  isDocumentsVerified   Boolean   @default(false)
+  // Поля 2FA — переход к мульти-методной архитектуре:
   twoFactorEnabled    Boolean   @default(false)
+  enabledMfaMethods   String[]  @default([])
+  isSmsEnabled        Boolean   @default(false)
+  otpSecret           String?
+  isOtpEnabled        Boolean   @default(false)
   twoFactorCode       String?
   twoFactorExpiresAt  DateTime?
   twoFactorMethod     String?
-
   // Отношения:
   sessions          Session[]
+  backupCodes       BackupCode[]
   clientOrders      Order[]   @relation("ClientOrders")
   providerOrders    Order[]   @relation("ProviderOrders")
+}
+
+model BackupCode {
+  id       String   @id @default(cuid())
+  codeHash String
+  isUsed   Boolean  @default(false)
+  userId   String
+  user     User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  createdAt DateTime @default(now())
+
+  @@index([userId])
 }
 
 model Session {
@@ -62,10 +85,15 @@ model Order {
   provider    User?       @relation("ProviderOrders", fields: [providerId], references: [id], onDelete: SetNull)
   status      OrderStatus @default(pending)
   amount      Decimal     @db.Decimal(10, 2)
+  paymentMethod PaymentMethod?
+  paymentToken  String?
+  transactionId String?
+  paidAt      DateTime?
   createdAt   DateTime    @default(now())
   updatedAt   DateTime    @updatedAt
 
   @@index([clientId])
   @@index([providerId])
   @@index([status])
+  @@index([transactionId])
 }
