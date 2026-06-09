@@ -10,6 +10,7 @@ generator client {
 enum UserRole {
   client
   provider
+  admin
 }
 
 enum OrderStatus {
@@ -50,6 +51,7 @@ model User {
   backupCodes       BackupCode[]
   clientOrders      Order[]   @relation("ClientOrders")
   providerOrders    Order[]   @relation("ProviderOrders")
+  auditLogs         AuditLog[] @relation("AuditActor")
 }
 
 model BackupCode {
@@ -96,4 +98,19 @@ model Order {
   @@index([providerId])
   @@index([status])
   @@index([transactionId])
+}
+
+model AuditLog {
+  id        String   @id @default(cuid())
+  actorId   String?
+  actor     User?    @relation("AuditActor", fields: [actorId], references: [id], onDelete: SetNull)
+  action    String
+  entityType String
+  entityId  String?
+  meta      Json?
+  createdAt DateTime @default(now())
+
+  @@index([actorId])
+  @@index([entityType])
+  @@index([createdAt])
 }

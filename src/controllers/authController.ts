@@ -10,6 +10,7 @@ import { crypto } from '@otplib/plugin-crypto-noble';
 import qrcode from 'qrcode';
 import { UserRole } from '@prisma/client';
 import { decrypt, encrypt } from '../utils/crypto.js';
+import { writeAuditLog } from '../utils/audit.js';
 
 const normalizePhone = (p: string): string | null => {
   if (!p) return null;
@@ -113,6 +114,75 @@ const normalizeMfaMethod = (method: any): TwoFactorMethod | null => {
 const isValidTwoFactorMethod = (method: any): method is TwoFactorMethod =>
   normalizeMfaMethod(method) !== null;
 
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+const LOGIN_MAX_ATTEMPTS = 5;
+const LOGIN_BLOCK_MS = 15 * 60 * 1000;
+const TWO_FACTOR_WINDOW_MS = 10 * 60 * 1000;
+const TWO_FACTOR_MAX_ATTEMPTS = 6;
+const TWO_FACTOR_BLOCK_MS = 10 * 60 * 1000;
+
+type AttemptBucket = {
+  count: number;
+  resetAt: number;
+  blockedUntil?: number;
+};
+
+const loginAttempts = new Map<string, AttemptBucket>();
+const twoFactorAttempts = new Map<string, AttemptBucket>();
+const ipAttempts = new Map<string, AttemptBucket>();
+
+const getAttemptState = (
+  bucketMap: Map<string, AttemptBucket>,
+  key: string,
+  windowMs: number,
+): AttemptBucket => {
+  const now = Date.now();
+  const existing = bucketMap.get(key);
+  if (!existing || existing.resetAt <= now) {
+    const fresh = { count: 0, resetAt: now + windowMs };
+    bucketMap.set(key, fresh);
+    return fresh;
+  }
+  return existing;
+};
+
+const isBlocked = (bucket: AttemptBucket): boolean =>
+  typeof bucket.blockedUntil === 'number' && bucket.blockedUntil > Date.now();
+
+const registerAttempt = (
+  bucketMap: Map<string, AttemptBucket>,
+  key: string,
+  windowMs: number,
+  maxAttempts: number,
+  blockMs: number,
+) => {
+  const bucket = getAttemptState(bucketMap, key, windowMs);
+  bucket.count += 1;
+  if (bucket.count >= maxAttempts) {
+    bucket.blockedUntil = Date.now() + blockMs;
+    bucket.count = 0;
+    bucket.resetAt = bucket.blockedUntil;
+  }
+  bucketMap.set(key, bucket);
+  return bucket;
+};
+
+const resetAttempt = (bucketMap: Map<string, AttemptBucket>, key: string) => {
+  bucketMap.delete(key);
+};
+
+const getClientIp = (req: Request): string => {
+  const forwardedFor = req.headers['x-forwarded-for'];
+  const firstForwarded =
+    typeof forwardedFor === 'string'
+      ? forwardedFor.split(',')[0]?.trim()
+      : Array.isArray(forwardedFor)
+        ? forwardedFor[0]?.trim()
+        : '';
+
+  return firstForwarded || req.ip || req.socket.remoteAddress || 'unknown';
+};
+
 const mergeMfaMethods = (
   existing: string[] = [],
   method: TwoFactorMethod,
@@ -200,6 +270,13 @@ export const register = async (req: Request, res: Response): Promise<void> => {
       (req.headers['user-agent'] as string) ||
       'Неизвестное устройство';
     const token = await createSession(user.id, ua);
+    void writeAuditLog({
+      actorId: user.id,
+      action: 'auth.register',
+      entityType: 'user',
+      entityId: user.id,
+      meta: { phone: cleanPhone, email: email || null },
+    });
     res.status(201).json({ token, user: decryptSensitiveProfileData(user) });
   } catch (error) {
     res.status(500).json({ error: 'Ошибка сервера' });
@@ -210,14 +287,51 @@ export const login = async (req: Request, res: Response): Promise<void> => {
   try {
     const { login, password, deviceName } = req.body;
     const normalized = normalizePhone(login) || login;
+    const loginKey = `login:${String(normalized || '').toLowerCase()}`;
+    const ipKey = `ip:${getClientIp(req)}`;
+    const loginBucket = getAttemptState(
+      loginAttempts,
+      loginKey,
+      LOGIN_WINDOW_MS,
+    );
+    const ipBucket = getAttemptState(ipAttempts, ipKey, LOGIN_WINDOW_MS);
+    if (isBlocked(loginBucket)) {
+      res.status(429).json({
+        error: 'Слишком много попыток. Повторите позже.',
+      });
+      return;
+    }
+    if (isBlocked(ipBucket)) {
+      res.status(429).json({
+        error: 'Слишком много попыток с вашего IP. Повторите позже.',
+      });
+      return;
+    }
     const user = await prisma.user.findFirst({
       where: { OR: [{ phone: normalized }, { email: login }] },
     });
 
     if (!user || !(await bcrypt.compare(password, user.passwordHash))) {
+      registerAttempt(
+        loginAttempts,
+        loginKey,
+        LOGIN_WINDOW_MS,
+        LOGIN_MAX_ATTEMPTS,
+        LOGIN_BLOCK_MS,
+      );
+      registerAttempt(
+        ipAttempts,
+        ipKey,
+        LOGIN_WINDOW_MS,
+        LOGIN_MAX_ATTEMPTS * 2,
+        LOGIN_BLOCK_MS,
+      );
       res.status(401).json({ error: 'Неверные данные' });
       return;
     }
+
+    resetAttempt(loginAttempts, loginKey);
+    resetAttempt(ipAttempts, ipKey);
 
     const ua =
       deviceName ||
@@ -230,12 +344,20 @@ export const login = async (req: Request, res: Response): Promise<void> => {
     )
       ? user.twoFactorMethod
       : availableMethods[0] || null;
+    const { passwordHash: _passwordHash, ...safeUser } = decryptSensitiveProfileData(user) as any;
 
     res.status(200).json({
       token,
-      user: decryptSensitiveProfileData(user),
+      user: safeUser,
       availableMethods,
       preferredMethod,
+    });
+    void writeAuditLog({
+      actorId: user.id,
+      action: 'auth.login',
+      entityType: 'session',
+      entityId: user.id,
+      meta: { deviceName: ua },
     });
   } catch (error) {
     res.status(500).json({ error: 'Ошибка сервера' });
@@ -313,6 +435,7 @@ const hasUnusedBackupCodes = async (userId: string): Promise<boolean> => {
   return count > 0;
 };
 
+
 export const generateBackupCodesRoute = async (
   req: Request,
   res: Response,
@@ -321,6 +444,18 @@ export const generateBackupCodesRoute = async (
     const user = await getSessionUser(req);
     if (!user) {
       return res.status(401).json({ error: 'Сессия не найдена' });
+    }
+
+    const { currentPassword } = req.body;
+    if (typeof currentPassword !== 'string' || currentPassword.trim().length === 0) {
+      return res.status(400).json({ error: 'Требуется пароль' });
+    }
+
+    const passwordMatch = await bcrypt.compare(currentPassword, user.passwordHash);
+    if (!passwordMatch) {
+      return res
+        .status(401)
+        .json({ error: 'Неверный пароль для подтверждения операции' });
     }
 
     const codes = await generateBackupCodes(user.id);
@@ -337,6 +472,13 @@ export const generateBackupCodesRoute = async (
       },
     });
 
+    void writeAuditLog({
+      actorId: user.id,
+      action: '2fa.backup.generate',
+      entityType: 'user',
+      entityId: user.id,
+      meta: { count: codes.length },
+    });
     return res.status(200).json({ codes });
   } catch (error) {
     console.error('Ошибка generateBackupCodesRoute:', error);
@@ -418,6 +560,53 @@ export const updateProfile = async (req: Request, res: Response): Promise<void> 
     res.status(500).json({ error: 'Ошибка сервера' });
   }
 };
+
+export const changePassword = async (
+  req: Request,
+  res: Response,
+): Promise<Response> => {
+  try {
+    const user = await getSessionUser(req);
+    if (!user) {
+      return res.status(401).json({ error: 'Сессия не найдена' });
+    }
+
+    const { currentPassword, newPassword } = req.body;
+    if (
+      typeof currentPassword !== 'string' ||
+      currentPassword.trim().length === 0 ||
+      typeof newPassword !== 'string' ||
+      newPassword.trim().length < 8
+    ) {
+      return res.status(400).json({ error: 'Некорректные данные' });
+    }
+
+    const passwordMatch = await bcrypt.compare(currentPassword, user.passwordHash);
+    if (!passwordMatch) {
+      return res
+        .status(401)
+        .json({ error: 'Неверный пароль для подтверждения операции' });
+    }
+
+    const passwordHash = await bcrypt.hash(newPassword, 10);
+    await prisma.user.update({
+      where: { id: user.id },
+      data: { passwordHash },
+    });
+
+    void writeAuditLog({
+      actorId: user.id,
+      action: 'auth.password.change',
+      entityType: 'user',
+      entityId: user.id,
+    });
+
+    return res.status(200).json({ success: true });
+  } catch (error) {
+    console.error('Ошибка changePassword:', error);
+    return res.status(500).json({ error: 'Ошибка сервера' });
+  }
+};
 export const getAvailableMfaMethods = async (
   req: Request,
   res: Response,
@@ -447,8 +636,9 @@ export const resetBackupCodes = async (
   res: Response,
 ): Promise<Response> => {
   try {
-    const { password } = req.body;
-    if (!password || typeof password !== 'string') {
+    const { password, currentPassword } = req.body;
+    const passwordToCheck = currentPassword ?? password;
+    if (!passwordToCheck || typeof passwordToCheck !== 'string') {
       return res.status(400).json({ error: 'Требуется пароль' });
     }
 
@@ -457,12 +647,18 @@ export const resetBackupCodes = async (
       return res.status(401).json({ error: 'Сессия не найдена' });
     }
 
-    const isMatch = await bcrypt.compare(password, user.passwordHash);
+    const isMatch = await bcrypt.compare(passwordToCheck, user.passwordHash);
     if (!isMatch) {
       return res.status(403).json({ error: 'Неверный пароль' });
     }
 
     await prisma.backupCode.deleteMany({ where: { userId: user.id } });
+    void writeAuditLog({
+      actorId: user.id,
+      action: '2fa.backup.reset',
+      entityType: 'user',
+      entityId: user.id,
+    });
     return res.status(200).json({ message: 'Резервные коды сброшены' });
   } catch (error) {
     console.error('Ошибка resetBackupCodes:', error);
@@ -496,6 +692,13 @@ export const verifyBackupCode = async (
           data: { isUsed: true },
         });
 
+        void writeAuditLog({
+          actorId: user.id,
+          action: '2fa.backup.verify',
+          entityType: 'user',
+          entityId: user.id,
+          meta: { backupCodeId: backupCode.id },
+        });
         return res.status(200).json({ message: 'Резервный код принят' });
       }
     }
@@ -519,7 +722,7 @@ export const toggle2FA = async (
       return res.status(401).json({ error: 'Сессия не найдена' });
     }
 
-    const { enabled, method, confirmed, code } = req.body;
+    const { enabled, action, method, confirmed, code, currentPassword } = req.body;
     const normalizedMethod = normalizeMfaMethod(method);
     if (!normalizedMethod) {
       return res.status(400).json({ error: 'Неверный метод 2FA' });
@@ -533,7 +736,23 @@ export const toggle2FA = async (
       return res.status(401).json({ error: 'Пользователь не найден' });
     }
 
-    if (enabled) {
+    if (typeof currentPassword !== 'string' || currentPassword.trim().length === 0) {
+      return res.status(400).json({ error: 'Требуется пароль' });
+    }
+
+    const passwordMatch = await bcrypt.compare(currentPassword, user.passwordHash);
+    if (!passwordMatch) {
+      return res
+        .status(401)
+        .json({ error: 'Неверный пароль для подтверждения операции' });
+    }
+
+    const isEnableAction =
+      typeof action === 'string'
+        ? action === 'enable'
+        : Boolean(enabled);
+
+    if (isEnableAction) {
       if (!confirmed) {
         const generatedCode = Math.floor(
           100000 + Math.random() * 900000,
@@ -678,6 +897,18 @@ export const generateOtpSetup = async (
       return res.status(401).json({ error: 'Сессия не найдена' });
     }
 
+    const { currentPassword } = req.body;
+    if (typeof currentPassword !== 'string' || currentPassword.trim().length === 0) {
+      return res.status(400).json({ error: 'Требуется пароль' });
+    }
+
+    const passwordMatch = await bcrypt.compare(currentPassword, user.passwordHash);
+    if (!passwordMatch) {
+      return res
+        .status(401)
+        .json({ error: 'Неверный пароль для подтверждения операции' });
+    }
+
     const secret = generateSecret({ crypto, base32 });
     const label = user.email || user.phone || user.id;
     const otpAuthUrl = generateTOTP({ issuer: 'SafeService', label, secret });
@@ -691,6 +922,12 @@ export const generateOtpSetup = async (
       },
     });
 
+    void writeAuditLog({
+      actorId: user.id,
+      action: '2fa.totp.setup',
+      entityType: 'user',
+      entityId: user.id,
+    });
     return res.status(200).json({ qrCodeUrl });
   } catch (error) {
     console.error('Ошибка generateOtpSetup:', error);
@@ -742,6 +979,12 @@ export const verifyOtpToken = async (
       },
     });
 
+    void writeAuditLog({
+      actorId: user.id,
+      action: '2fa.totp.verify',
+      entityType: 'user',
+      entityId: user.id,
+    });
     return res
       .status(200)
       .json({ message: 'TOTP успешно активирован', user: updatedUser });
@@ -766,6 +1009,29 @@ export const requestTwoFactor = async (
     const session = await getSession(req);
     if (!session) {
       res.status(401).json({ error: 'Сессия не найдена' });
+      return;
+    }
+
+    if (normalizedMethod === 'totp') {
+      void writeAuditLog({
+        actorId: session.userId,
+        action: '2fa.totp.challenge',
+        entityType: 'user',
+        entityId: session.userId,
+      });
+      const user = await prisma.user.findUnique({
+        where: { id: session.userId },
+      });
+
+      if (!user?.otpSecret) {
+        res.status(400).json({ error: 'TOTP secret not found' });
+        return;
+      }
+
+      res.json({
+        message: 'TOTP challenge is ready',
+        method: normalizedMethod,
+      });
       return;
     }
 
@@ -823,15 +1089,117 @@ export const verifyTwoFactorCode = async (
       where: { id: session.userId },
     });
 
+    if (!user) {
+      return res.status(401).json({ error: 'Пользователь не найден' });
+    }
+
+    const twoFactorKey = `2fa:${user.id}:${normalizedMethod}`;
+    const ipKey = `ip:${getClientIp(req)}:2fa:${normalizedMethod}`;
+    const twoFactorBucket = getAttemptState(
+      twoFactorAttempts,
+      twoFactorKey,
+      TWO_FACTOR_WINDOW_MS,
+    );
+    const ipBucket = getAttemptState(
+      ipAttempts,
+      ipKey,
+      TWO_FACTOR_WINDOW_MS,
+    );
+    if (isBlocked(twoFactorBucket)) {
+      return res.status(429).json({
+        error: 'Слишком много попыток. Повторите позже.',
+      });
+    }
+    if (isBlocked(ipBucket)) {
+      return res.status(429).json({
+        error: 'Слишком много попыток с вашего IP. Повторите позже.',
+      });
+    }
+
+    if (normalizedMethod === 'totp') {
+      if (!user.otpSecret) {
+        return res.status(400).json({ error: 'TOTP secret not found' });
+      }
+
+      const isValid = verify({
+        token: code.trim(),
+        secret: user.otpSecret,
+        crypto,
+        base32,
+      });
+
+      if (!isValid) {
+        registerAttempt(
+          twoFactorAttempts,
+          twoFactorKey,
+          TWO_FACTOR_WINDOW_MS,
+          TWO_FACTOR_MAX_ATTEMPTS,
+          TWO_FACTOR_BLOCK_MS,
+        );
+        registerAttempt(
+          ipAttempts,
+          ipKey,
+          TWO_FACTOR_WINDOW_MS,
+          TWO_FACTOR_MAX_ATTEMPTS * 2,
+          TWO_FACTOR_BLOCK_MS,
+        );
+        return res.status(400).json({ error: 'Неверный TOTP-код' });
+      }
+
+      resetAttempt(twoFactorAttempts, twoFactorKey);
+      resetAttempt(ipAttempts, ipKey);
+
+      const enabledMethods = mergeMfaMethods(
+        user.enabledMfaMethods ?? [],
+        'totp',
+      );
+
+      await prisma.user.update({
+        where: { id: user.id },
+        data: {
+          twoFactorEnabled: true,
+          enabledMfaMethods: enabledMethods,
+          isOtpEnabled: true,
+          twoFactorMethod: 'totp',
+          twoFactorCode: null,
+          twoFactorExpiresAt: null,
+        },
+      });
+
+      void writeAuditLog({
+        actorId: user.id,
+        action: '2fa.totp.verify',
+        entityType: 'user',
+        entityId: user.id,
+      });
+      return res.status(200).json({ message: 'TOTP успешно подтвержден' });
+    }
+
     if (
-      !user ||
       user.twoFactorMethod !== normalizedMethod ||
       user.twoFactorCode !== code ||
       !user.twoFactorExpiresAt ||
       new Date() > user.twoFactorExpiresAt
     ) {
+      registerAttempt(
+        twoFactorAttempts,
+        twoFactorKey,
+        TWO_FACTOR_WINDOW_MS,
+        TWO_FACTOR_MAX_ATTEMPTS,
+        TWO_FACTOR_BLOCK_MS,
+      );
+      registerAttempt(
+        ipAttempts,
+        ipKey,
+        TWO_FACTOR_WINDOW_MS,
+        TWO_FACTOR_MAX_ATTEMPTS * 2,
+        TWO_FACTOR_BLOCK_MS,
+      );
       return res.status(400).json({ error: 'Неверный или просроченный код' });
     }
+
+    resetAttempt(twoFactorAttempts, twoFactorKey);
+    resetAttempt(ipAttempts, ipKey);
 
     const enabledMethods = mergeMfaMethods(
       user.enabledMfaMethods ?? [],
@@ -845,10 +1213,16 @@ export const verifyTwoFactorCode = async (
         twoFactorCode: null,
         twoFactorExpiresAt: null,
         isSmsEnabled: normalizedMethod === 'sms' ? true : user.isSmsEnabled,
-        isOtpEnabled: normalizedMethod === 'totp' ? true : user.isOtpEnabled,
+        isOtpEnabled: user.isOtpEnabled,
       },
     });
 
+    void writeAuditLog({
+      actorId: user.id,
+      action: '2fa.sms.verify',
+      entityType: 'user',
+      entityId: user.id,
+    });
     return res.status(200).json({ message: '2FA успешно активирована' });
   } catch (error) {
     console.error('Ошибка verifyTwoFactorCode:', error);
@@ -864,11 +1238,27 @@ export const requestSmsCode = async (
   return requestTwoFactor(req, res);
 };
 
+export const requestTotpCode = async (
+  req: Request,
+  res: Response,
+): Promise<void> => {
+  req.body.method = 'totp';
+  return requestTwoFactor(req, res);
+};
+
 export const verifySmsCode = async (
   req: Request,
   res: Response,
 ): Promise<Response> => {
   req.body.method = 'sms';
+  return verifyTwoFactorCode(req, res);
+};
+
+export const verifyTotpCode = async (
+  req: Request,
+  res: Response,
+): Promise<Response> => {
+  req.body.method = 'totp';
   return verifyTwoFactorCode(req, res);
 };
 

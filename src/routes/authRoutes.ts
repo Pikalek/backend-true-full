@@ -7,6 +7,8 @@ import {
   get2FAStatus,
   requestTwoFactor,
   verifyTwoFactorCode,
+  verifyTotpCode,
+  verifySmsCode,
   generateOtpSetup,
   verifyOtpToken,
   generateBackupCodesRoute,
@@ -15,6 +17,7 @@ import {
   verifyBackupCode,
   getAvailableMfaMethods,
   updateProfile,
+  changePassword,
   getSessions,
   deleteSession,
   deleteOtherSessions,
@@ -28,12 +31,15 @@ router.post('/register', register);
 router.post('/login', login);
 router.get('/me', getMe);
 router.post('/update-identity', authenticateToken, updateProfile);
+router.post('/change-password', authenticateToken, changePassword);
 
 // Группа 2FA (единый стандарт)
 router.post('/2fa/toggle', authenticateToken, toggle2FA);
 router.get('/2fa/status', authenticateToken, get2FAStatus);
 router.post('/2fa/request', authenticateToken, requestTwoFactor);
 router.post('/2fa/verify', authenticateToken, verifyTwoFactorCode);
+router.post('/2fa/verify-totp', authenticateToken, verifyTotpCode);
+router.post('/2fa/verify-sms', authenticateToken, verifySmsCode);
 router.post('/2fa/otp/setup', authenticateToken, generateOtpSetup);
 router.post('/2fa/otp/verify', authenticateToken, verifyOtpToken);
 router.post(
